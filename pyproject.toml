@@ -6,8 +6,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "OctoPrint-Crealitycloud"
-version = "1.0.9"
-description = "A OctoPrint-Plugin that connect the Octoprint to Creality Could"
+version = "1.1.0"
+description = "An OctoPrint plugin that connects OctoPrint to Creality Cloud, with WebRTC live video support"
 authors = [
     { name = "hemiao & xiongrui", email = "hemiao@creality.com" },
 ]
@@ -18,6 +18,7 @@ dependencies = [
     "requests>=2.22.0",
     "paho-mqtt>=1.6,<3",
     "tb-mqtt-client==1.4.1",
+    "websocket-client>=1.6",
 ]
 dynamic = [
     "license",
@@ -30,6 +31,13 @@ crealitycloud = "octoprint_crealitycloud"
 Homepage = "https://github.com/crealitycloud/OctoPrint-Crealitycloud"
 
 [project.optional-dependencies]
+# Live video (WebRTC) dependencies. On Raspberry Pi it is usually easier to
+# install the Debian packages python3-av and python3-aiortc instead of
+# building av/aiortc with pip (see README).
+video = [
+    "av>=10.0.0,<11",
+    "aiortc>=1.4.0,<1.5",
+]
 develop = [
     "go-task-bin",
 ]

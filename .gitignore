@@ -2,8 +2,18 @@
 *.swp
 .idea
 *.iml
-build
-dist
+build/
+dist/
 *.egg*
 .DS_Store
 *.zip
+__pycache__/
+.eggs/
+.venv/
+venv/
+
+# Local OctoPrint credentials/config must never be committed
+config.json
+p2pcfg.json
+*.jwt
+*.token
