@@ -50,24 +50,6 @@ class CrealitycloudPlugin(
     def on_print_progress(self, storage, path, progress):
         self._crealitycloud.on_progress(storage, progress)
 
-    def get_update_information(self):
-        # Define the configuration for your plugin to use with the Software Update
-        # Plugin here. See https://docs.octoprint.org/en/master/bundledplugins/softwareupdate.html
-        # for details.
-        return {
-            "crealitycloud": {
-                "displayName": "Crealitycloud Plugin",
-                "displayVersion": self._plugin_version,
-                # version check: github repository
-                "type": "github_release",
-                "user": "crealitycloud",
-                "repo": "OctoPrint-CrealityCloud",
-                "current": self._plugin_version,
-                # update method: pip
-                "pip": "https://github.com/crealitycloud/OctoPrint-CrealityCloud/archive/{target_version}.zip",
-            }
-        }
-
     def get_template_configs(self):
         return [dict(type="settings", custom_bindings=True)]
 
@@ -188,7 +170,6 @@ def __plugin_load__():
 
     global __plugin_hooks__
     __plugin_hooks__ = {
-        "octoprint.plugin.softwareupdate.check_config": __plugin_implementation__.get_update_information,
         "octoprint.comm.protocol.gcode.sent": __plugin_implementation__.gCodeHandlerSent,
         "octoprint.comm.protocol.gcode.received": __plugin_implementation__.gCodeHandlerreceived,
     }

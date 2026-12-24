@@ -1,6 +1,8 @@
+import asyncio
 import gzip
 import logging
 import os
+import queue
 import tempfile
 import threading
 import time
@@ -19,10 +21,21 @@ import psutil
 import requests
 from octoprint.events import Events, eventManager
 from octoprint.filemanager.destinations import FileDestinations
+from octoprint.util import RepeatedTimer
 
 from octoprint_crealitycloud.filecontrol import filecontrol
 
 from .config import CrealityConfig
+
+try:
+    from .signaling_channel import WebSocketClient
+    from .webrtc_manager import WebrtcManager
+except Exception as _webrtc_import_error:  # keep cloud printing working even if WebRTC deps are missing
+    WebSocketClient = None
+    WebrtcManager = None
+    _WEBRTC_IMPORT_ERROR = _webrtc_import_error
+else:
+    _WEBRTC_IMPORT_ERROR = None
 
 
 class ErrorCode(Enum):
@@ -40,7 +53,7 @@ class ErrorCode(Enum):
 
 
 class CrealityPrinter:
-    def __init__(self, plugin, lk, thingsboard):
+    def __init__(self, plugin, lk, thingsboard, tbid=None, region=5, recorder=None):
 
         self._logger = logging.getLogger("octoprint.plugins.crealityprinter")
         self._config = CrealityConfig(plugin)
@@ -86,6 +99,17 @@ class CrealityPrinter:
         self.thingsboard = thingsboard
         self._rpc_requestid = None
         self._rpc_client = None
+        self._jwttoken = None
+        self._livestream = None
+        self._pullclient = None
+        self._webrtc_thread = None
+        self._thingsboard_Id = tbid
+        self.websocket_queue = queue.Queue()
+        self.close_queue = queue.Queue()
+        self.WebSocketClient = None
+        self.WebrtcManager = None
+        self.region = region
+        self.recorder = recorder
         self._telemetry_msg = {}
         self._attributes_msg = {}
         self._model = ''
@@ -102,7 +126,14 @@ class CrealityPrinter:
         if not payload:
             return
         try:
-            self._logger.info('tb_send_attributes:%s', payload)
+            if isinstance(payload, dict):
+                logged = {
+                    k: ("<%d chars>" % len(str(v)) if k in ("token", "pullclient") else v)
+                    for k, v in payload.items()
+                }
+            else:
+                logged = payload
+            self._logger.info('tb_send_attributes:%s', logged)
             self.thingsboard.send_attributes(payload)
         except Exception as e:
             self._logger.error(e)
@@ -734,3 +765,123 @@ class CrealityPrinter:
         else:
             self._printLeftTime = int(v)
             self._telemetry_msg["printLeftTime"] = self._printLeftTime
+
+    @property
+    def token(self):
+        return self._jwttoken
+
+    @token.setter
+    def token(self, v):
+        self._jwttoken = str(v)
+        if self.WebSocketClient is not None:
+            self.WebSocketClient.token_update(self._jwttoken)
+        if self.WebrtcManager is not None:
+            self.WebrtcManager.token_update(self._jwttoken)
+        self._attributes_msg["token"] = self._jwttoken
+        self._ensure_webrtc_thread()
+
+    def _ensure_webrtc_thread(self):
+        if WebSocketClient is None or WebrtcManager is None:
+            self._logger.error(
+                "WebRTC dependencies are not available, live video disabled: %s",
+                _WEBRTC_IMPORT_ERROR,
+            )
+            return
+        if self._webrtc_thread is not None and self._webrtc_thread.is_alive():
+            return
+        try:
+            self._webrtc_thread = threading.Thread(target=self.start_webrtc_service, daemon=True)
+            self._webrtc_thread.start()
+        except Exception as e:
+            self._logger.error(e)
+
+    @property
+    def pullclient(self):
+        return self._pullclient
+
+    @pullclient.setter
+    def pullclient(self, v):
+        if self._pullclient == str(v):
+            return
+        self._pullclient = str(v)
+        self._attributes_msg["pullclient"] = self._pullclient
+
+    @property
+    def livestream(self):
+        return self._livestream
+
+    @livestream.setter
+    def livestream(self, v):
+        if self._livestream == int(v):
+            return
+        self._livestream = int(v)
+        self._attributes_msg["livestream"] = self._livestream
+        if self._livestream == 0:
+            # If the peer id is unknown, stop every active peer instead of leaving it open
+            self.close_queue.put(self._pullclient if self._pullclient else "all")
+
+    async def websocket_msg_run(self, webrtcmanager, websocketclient):
+        while True:
+            await asyncio.sleep(0.1)
+            if not self.websocket_queue.empty():
+                message = self.websocket_queue.get()
+                await webrtcmanager.signaling_message_handler(websocketclient, message)
+            if not self.close_queue.empty():
+                peerId = self.close_queue.get()
+                self._logger.info("close_queue:%s", peerId)
+                if peerId == "all":
+                    self._logger.info("close all")
+                    break
+                await webrtcmanager.remove_peer(peerId)
+        try:
+            self.WebSocketClient.close()
+        except Exception as e:
+            self._logger.error(e)
+        if getattr(self, "_pc_update_timer", None) is not None:
+            self._pc_update_timer.cancel()
+            self._pc_update_timer = None
+
+    def start_webrtc_service(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            if self.region == 0:
+                URL = "wss://api.crealitycloud.cn/api/cxy/ws/webrtc/signal/push/"
+            else:
+                URL = "wss://api.crealitycloud.com/api/cxy/ws/webrtc/signal/push/"
+            webrtcOptions = {
+                "enableDataChannel": False,
+                "enableLocalStream": True,
+                "enableRemoteStream": False,
+                "cameraDevice": "rtsp://127.0.0.1:8554/ch0_0",
+            }
+            self.WebrtcManager = WebrtcManager(
+                self._thingsboard_Id,
+                self._thingsboard_Id,
+                webrtcOptions,
+                self.close_queue,
+                self._jwttoken,
+                self.region,
+                self.recorder,
+                verbose=True,
+            )
+            self._logger.info("connecting WebRTC signaling websocket")
+            self.WebSocketClient = WebSocketClient(
+                URL + str(self._thingsboard_Id), self.websocket_queue, self._jwttoken
+            )
+            self._pc_update_timer = RepeatedTimer(30, self.peerconnection_upadate, run_first=False)
+            self._pc_update_timer.start()
+            loop.run_until_complete(
+                self.websocket_msg_run(self.WebrtcManager, self.WebSocketClient)
+            )
+        except Exception as e:
+            self._logger.error("webrtc service error: %s", e)
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    def peerconnection_upadate(self):
+        if self.WebrtcManager is not None and self.WebSocketClient is not None:
+            self.WebrtcManager.push_state(self.WebSocketClient)

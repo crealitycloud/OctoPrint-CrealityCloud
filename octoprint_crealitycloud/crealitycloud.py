@@ -1,6 +1,8 @@
 import logging
 import os
 import calendar
+import subprocess
+import threading
 import time
 
 from octoprint.events import Events
@@ -33,9 +35,8 @@ class CrealityCloud:
         self._octoprinter = plugin._printer
         self._config = CrealityConfig(plugin)
         self._video_started = False
+        self.recorder = None
         self._aliprinter = None
-        self._p2p_service_thread = None
-        self._video_service_thread = None
         self._p2p_service_thread = None
         self._video_service_thread = None
         self._active_service_thread = None
@@ -177,7 +178,9 @@ class CrealityCloud:
             self.thingsboard = ThingsBoard(thingsboard_Id,thingsboard_Token)
             self.thingsboard.on_server_side_rpc_request = self.on_server_side_rpc_request
             self.thingsboard.client_initialization(region)
-            self._aliprinter = CrealityPrinter(self.plugin, self.lk, self.thingsboard)
+            self._aliprinter = CrealityPrinter(
+                self.plugin, self.lk, self.thingsboard, thingsboard_Id, region, self.recorder
+            )
             self._progress = ProgressMonitor()
             self._aliprinter.printer.register_callback(self._progress)
 
@@ -264,12 +267,18 @@ class CrealityCloud:
         self._logger.info("on_unsubscribe_topic mid:%d", mid)
         pass
 
+    @staticmethod
+    def _mask_prop(prop_name, prop_value):
+        if prop_name in ("token", "pullclient", "jwtToken") and prop_value is not None:
+            return "<%d chars>" % len(str(prop_value))
+        return prop_value
+
     def on_thing_prop_changed(self, params, userdata):
         prop_names = list(params.keys())
         for prop_name in prop_names:
             prop_value = params.get(prop_name)
             self._logger.info(
-                "on_thing_prop_changed params:%s:%s", prop_name, prop_value
+                "on_thing_prop_changed params:%s:%s", prop_name, self._mask_prop(prop_name, prop_value)
             )
             try:
                 exec("self._aliprinter." + prop_name + "='" + str(prop_value) + "'")
@@ -289,10 +298,15 @@ class CrealityCloud:
         if method.find('set') >= 0:       
             setReturn = {"code":0}
             prop_names = list(params.keys())
+            # Apply token/pullclient before livestream so the live stream is stopped with the right peer id
+            for first in ("pullclient", "token"):
+                if first in prop_names:
+                    prop_names.remove(first)
+                    prop_names.insert(0, first)
             for prop_name in prop_names:
                 prop_value = params.get(prop_name)
                 self._logger.info(
-                    "on_thing_prop_changed params:%s:%s", prop_name, prop_value
+                    "on_thing_prop_changed params:%s:%s", prop_name, self._mask_prop(prop_name, prop_value)
                 )
                 try:
                     exec("self._aliprinter." + prop_name + "='" + str(prop_value) + "'")
@@ -307,7 +321,7 @@ class CrealityCloud:
             for prop_name in prop_names:
                 prop_value = params.get(prop_name)
                 self._logger.info(
-                    "on_thing_prop_changed params:%s:%s", prop_name, prop_value
+                    "on_thing_prop_changed params:%s:%s", prop_name, self._mask_prop(prop_name, prop_value)
                 )
                 try:
                     exec("self._aliprinter." + prop_name + "='" + str(prop_value) + "'")
@@ -322,6 +336,33 @@ class CrealityCloud:
 
     def on_start(self):
         self._logger.info("plugin started")
+        if os.path.exists("/dev/video0"):
+            if self._aliprinter is not None:
+                self._aliprinter.video = 1
+            self.video_start()
+
+    def video_start(self):
+        if self._video_service_thread is not None and self._video_service_thread.is_alive():
+            return
+        video_service_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "bin", "rtsp_server.sh"
+        )
+        if not os.path.exists(video_service_path):
+            self._logger.error("rtsp_server.sh not found: %s", video_service_path)
+            return
+        env = os.environ.copy()
+        self._logger.info("starting rtsp-simple-server")
+        self._video_service_thread = threading.Thread(
+            target=self._runcmd, args=(["/bin/bash", video_service_path], env), daemon=True
+        )
+        self._video_service_thread.start()
+
+    def _runcmd(self, command, env):
+        try:
+            popen = subprocess.Popen(command, env=env)
+            popen.wait()
+        except Exception as e:
+            self._logger.error("video service error: %s", e)
 
     def device_start(self):
         if self.thingsboard is None:
@@ -338,6 +379,11 @@ class CrealityCloud:
                 self._aliprinter.connect = 1
             else:
                 self._aliprinter.connect = 0
+            if os.path.exists("/dev/video0"):
+                self._aliprinter.video = 1
+                self.video_start()
+            else:
+                self._aliprinter.video = 0
 
     def on_event(self, event, payload):
 
@@ -359,6 +405,9 @@ class CrealityCloud:
             self._aliprinter.connect = 0
             if os.path.exists("/dev/video0"):
                 self._aliprinter.video = 1
+                self.video_start()
+            else:
+                self._aliprinter.video = 0
 
         elif event == Events.FIRMWARE_DATA:
             if "MACHINE_TYPE" in payload["data"]:
